@@ -70,6 +70,51 @@ path = "applications/org/application"
 }
 
 #[test]
+fn add_into_a_file_holding_only_its_description_keeps_the_description_at_the_top(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new()?;
+    let root = temp_dir.path();
+    write_mirror(root)?;
+    fs::create_dir_all(root.join("mirrors/applications"))?;
+    fs::write(
+        root.join("mirrors/applications/org.toml"),
+        "# The applications of the organization.\n",
+    )?;
+
+    for name in ["first", "second"] {
+        let output = mctl(
+            root,
+            &[
+                "add",
+                &format!("git@github.com:org/{name}.git"),
+                "--path",
+                &format!("applications/org/{name}"),
+                "--include",
+                "./mirrors/applications/org.toml",
+            ],
+        )?;
+        assert_success(&output, "mctl add --include");
+    }
+
+    let expected_include = r#"# The applications of the organization.
+
+[[repositories]]
+git = "git@github.com:org/first.git"
+path = "applications/org/first"
+
+[[repositories]]
+git = "git@github.com:org/second.git"
+path = "applications/org/second"
+"#;
+    assert_eq!(
+        fs::read_to_string(root.join("mirrors/applications/org.toml"))?,
+        expected_include
+    );
+
+    Ok(())
+}
+
+#[test]
 fn add_to_a_listed_include_keeps_its_comments_and_the_configuration(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = TempDir::new()?;

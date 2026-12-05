@@ -242,7 +242,25 @@ impl ConfigManager {
         }
 
         let entry = toml_edit::ser::to_document(&repo)?;
-        self.repositories_mut()?.push(entry.as_table().clone());
+        let mut table = entry.as_table().clone();
+
+        // A file that holds only its description, written before its first entry, keeps the
+        // description at its top: the document's trailing text goes above the first table,
+        // separated from it by a blank line as a file's description is.
+        let holds_only_text = self.document.as_table().is_empty();
+        let description = self
+            .document
+            .trailing()
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if holds_only_text && !description.is_empty() {
+            table.decor_mut().set_prefix(format!("{description}\n\n"));
+            self.document.set_trailing("");
+        }
+
+        self.repositories_mut()?.push(table);
 
         Ok(())
     }
