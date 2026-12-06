@@ -232,6 +232,7 @@ wykrywany z obecności manifestów, nic nie trzeba deklarować.
     mctl graph                       # bieżący katalog
     mctl graph <katalog> [--format json]
     mctl hydrate <katalog>           # sklonuj DOKŁADNIE to domknięcie
+    mctl hydrate <katalog> --into <układ> --from-workspace   # to samo z checkoutów, obok
 
 `graph` odpowiada na pytanie „co właściwie wchodzi w skład tej aplikacji"
 i **znajduje martwe ścieżki** — odwołania do układu sprzed migracji, które
@@ -244,6 +245,16 @@ inaczej wychodzą dopiero przy budowaniu, godzinę później:
 `hydrate` montuje domknięcie na świeżej maszynie bez pełnego `sync` 230
 repozytoriów: klonuje repo katalogu, liczy graf tym, co ma, dociąga repo
 wskazane przez błąd i powtarza aż do punktu stałego (xbooks-api: 6 repo, 15 s).
+
+`hydrate <katalog> --into <układ> --from-workspace [--ref <ścieżka>=<gałąź>]…` kładzie domknięcie
+w innym korzeniu, jako kopie `git clone --shared` checkoutów tego workspace'u: bez sieci i bez
+zapisu w checkoutach. Kopia ma zdalne `workspace` (checkout) i `origin` (URL z manifestu), więc
+bierze dowolną gałąź checkoutu, także niewypchniętą, a gałąź zrobiona w układzie wypycha się tam,
+gdzie gałąź workspace'u. Do układu idą też pliki korzenia i domknięcia członków workspace'u
+Cargo z korzenia, bo Cargo czyta ich wszystkich. Katalog bez kodu (np. specyfikacja) idzie sam.
+Kopia z niezatwierdzonymi zmianami zostaje, jak jest. Tak buduje się i testuje kod dowolnej
+gałęzi bez uruchamiania Cargo w checkoutach, w których pracują inni
+(`xsystem-xdeploy-runner/local/xdeploy-local.sh`).
 
 Zależność `file:` wskazująca w głąb kraty Rusta jest traktowana jako
 ARTEFAKT jej budowania (`pkg` wasm-packa), nie paczka — do domknięcia wchodzi

@@ -6,6 +6,7 @@ pub mod diff;
 pub mod from_org;
 pub mod graph;
 pub mod hydrate;
+pub mod hydrate_from_workspace;
 pub mod init;
 pub mod list;
 pub mod move_repository;
@@ -66,7 +67,26 @@ pub fn execute(cli: Cli) -> Result<()> {
             },
         ),
         Commands::List { workspace, format } => list::execute(&cli.config, workspace, &format),
-        Commands::Hydrate { dir } => hydrate::execute(std::path::Path::new(&cli.config), &dir),
+        Commands::Hydrate {
+            dir,
+            into,
+            from_workspace,
+            refs,
+        } => {
+            let config_path = std::path::Path::new(&cli.config);
+
+            match into {
+                Some(into) if from_workspace => {
+                    let options = hydrate_from_workspace::HydrateIntoOptions {
+                        dir: &dir,
+                        into: std::path::Path::new(&into),
+                        refs: &refs,
+                    };
+                    hydrate_from_workspace::execute(config_path, &options)
+                }
+                _ => hydrate::execute(config_path, &dir),
+            }
+        }
         Commands::Graph { dir, format } => {
             graph::execute(std::path::Path::new(&cli.config), &dir, &format)
         }

@@ -138,6 +138,20 @@ pub enum Commands {
     Hydrate {
         /// Workspace-relative directory (e.g. applications/…/xbooks-api)
         dir: String,
+
+        /// Lay the closure out in this root instead of this workspace (with --from-workspace)
+        #[arg(long, requires = "from_workspace")]
+        into: Option<String>,
+
+        /// Clone the closure from this workspace's checkouts (`git clone --shared`), not from
+        /// the network; needs --into
+        #[arg(long, requires = "into")]
+        from_workspace: bool,
+
+        /// `path=ref`: the branch, tag or commit of a checkout to take (with --from-workspace);
+        /// repeatable. Without it a repository takes its checkout's current branch
+        #[arg(long = "ref", requires = "from_workspace")]
+        refs: Vec<String>,
     },
 
     /// Print a directory's dependency closure computed from the workspace

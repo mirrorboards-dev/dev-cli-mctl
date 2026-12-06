@@ -186,7 +186,7 @@ fn rust_closure(root: &Path, app_dir: &Path) -> Result<BTreeSet<PathBuf>, GraphE
                 .and_then(|m| m.as_array())
             {
                 for member in members.iter().filter_map(|m| m.as_str()) {
-                    push_resolved(&dir, member, &manifest_path, &mut queue)?;
+                    push_member(&dir, member, &manifest_path, &mut queue)?;
                 }
             }
         }
@@ -308,6 +308,43 @@ fn workspace_root(dir: &Path, manifest: &toml::Value) -> Result<Option<PathBuf>,
     }
 
     Ok(None)
+}
+
+/// A workspace member: a path, or a directory's direct children with a manifest when it ends
+/// in `/*` (`framework/*`), the one glob form the workspaces use. Cargo reads a glob that
+/// matches nothing as a path and fails, so an empty match is a dead path here too.
+fn push_member(
+    base: &Path,
+    member: &str,
+    manifest: &Path,
+    queue: &mut Vec<PathBuf>,
+) -> Result<(), GraphError> {
+    let Some(parent) = member.strip_suffix("/*") else {
+        return push_resolved(base, member, manifest, queue);
+    };
+
+    let parent_dir = base.join(parent);
+    let dead_path = || GraphError::DeadPath {
+        manifest: manifest.to_path_buf(),
+        reference: member.to_string(),
+        resolved: parent_dir.clone(),
+    };
+    let children = std::fs::read_dir(&parent_dir).map_err(|_| dead_path())?;
+
+    let mut found = 0;
+    for child in children.flatten() {
+        let has_manifest = child.path().join("Cargo.toml").is_file();
+        if has_manifest {
+            queue.push(canonical(&child.path())?);
+            found += 1;
+        }
+    }
+
+    if found == 0 {
+        return Err(dead_path());
+    }
+
+    Ok(())
 }
 
 fn push_resolved(
