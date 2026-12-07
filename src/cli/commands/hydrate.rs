@@ -20,10 +20,6 @@ use colored::Colorize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Maksymalna liczba rund. Każda runda odkrywa co najmniej jedną warstwę
-/// zależności; realne domknięcia mają 2–4 warstwy.
-const MAX_ROUNDS: usize = 12;
-
 pub fn execute(config_path: &Path, dir: &str) -> Result<()> {
     let git = GitClient::new();
     git.check_git_available()
@@ -61,7 +57,14 @@ pub fn execute(config_path: &Path, dir: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("żadne repozytorium nie pokrywa ścieżki '{dir}'"))?;
     ensure_cloned(&git, &root, owner, &mut cloned)?;
 
-    for round in 1..=MAX_ROUNDS {
+    // Runda, która nie kończy pętli, klonuje co najmniej jedno repozytorium
+    // manifestu, a każde klonuje się raz. Pętla kończy się więc najpóźniej po
+    // tylu rundach, ile manifest ma repozytoriów, i jeszcze jednej, która nic
+    // nie dołożyła. Runda nie odkrywa całej warstwy: graf zatrzymuje się na
+    // pierwszej martwej ścieżce, więc runda z błędem dokłada jedno repozytorium.
+    let max_rounds = config.repositories.len() + 1;
+
+    for round in 1..=max_rounds {
         match closure(&root, &config, &dir) {
             Ok(graph) => {
                 let mut added = 0;
@@ -98,9 +101,9 @@ pub fn execute(config_path: &Path, dir: &str) -> Result<()> {
                 }
             }
         }
-        if round == MAX_ROUNDS {
+        if round == max_rounds {
             return Err(anyhow!(
-                "domknięcie nie ustabilizowało się po {MAX_ROUNDS} rundach"
+                "domknięcie nie ustabilizowało się po {max_rounds} rundach"
             ));
         }
     }
