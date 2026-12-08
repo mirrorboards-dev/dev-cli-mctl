@@ -120,3 +120,78 @@ fn an_unpushed_or_dirty_checkout_pins_nothing() {
     }
     assert!(pinned_file(temp.path()).contains(OLD_REV));
 }
+
+/// Adds an entry for the same checkout under another path, pinned by `pin` (a TOML line).
+fn add_entry(root: &Path, path: &str, pin: &str) {
+    let checkout = root.join("workspace").join(path);
+    fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+    git(
+        root,
+        &[
+            "clone",
+            "--quiet",
+            root.join("dep.git").to_str().unwrap(),
+            checkout.to_str().unwrap(),
+        ],
+    );
+
+    let config = root.join("package/.github-images/mirror.toml");
+    let mut file = fs::read_to_string(&config).unwrap();
+    file.push_str(&format!(
+        "\n[[repositories]]\ngit = \"git@example.com:org/{path}.git\"\npath = {path:?}\n{pin}\n"
+    ));
+    fs::write(&config, file).unwrap();
+}
+
+#[test]
+fn an_entry_without_a_pin_stops_pin_and_is_named() {
+    let (temp, _) = workspace_with_a_pinned_checkout();
+    add_entry(temp.path(), "deps/new", "");
+    add_entry(temp.path(), "deps/follows", "branch = \"main\"");
+    let before = pinned_file(temp.path());
+
+    let output = pin(temp.path());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("deps/new"), "{stderr}");
+    assert!(stderr.contains("deps/follows"), "{stderr}");
+    assert_eq!(pinned_file(temp.path()), before);
+}
+
+#[test]
+fn an_entry_pinned_by_tag_is_reported_as_skipped() {
+    let (temp, head) = workspace_with_a_pinned_checkout();
+    add_entry(temp.path(), "deps/released", "tag = \"v1\"");
+
+    let output = pin(temp.path());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("deps/released"), "{stdout}");
+    assert!(stdout.contains("tag v1"), "{stdout}");
+    assert!(pinned_file(temp.path()).contains(&format!("rev = \"{head}\"")));
+}
+
+#[test]
+fn a_named_entry_without_a_rev_stops_pin() {
+    let (temp, _) = workspace_with_a_pinned_checkout();
+    add_entry(temp.path(), "deps/released", "tag = \"v1\"");
+
+    let output = mctl(
+        temp.path(),
+        &[
+            "--config",
+            "package/.github-images/mirror.toml",
+            "pin",
+            "--from",
+            "workspace",
+            "deps/released",
+        ],
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("deps/released"), "{stderr}");
+    assert!(pinned_file(temp.path()).contains(OLD_REV));
+}

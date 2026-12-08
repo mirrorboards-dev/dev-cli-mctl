@@ -9,6 +9,6 @@ pub mod output;
 pub mod status;
 
 // Re-exports for convenience
-pub use client::{GitClient, GitClientConfig};
+pub use client::{GitClient, GitClientConfig, LocalChanges};
 pub use command::GitCommand;
 pub use status::{BranchInfo, FileStatus, FileStatusCode, RepositoryStatus, SyncStatus};

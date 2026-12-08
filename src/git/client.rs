@@ -1,7 +1,7 @@
 //! Git client implementation using external git CLI.
 
 use crate::core::error::{GitError, GitResult};
-use crate::core::repository::VersionSpec;
+use crate::core::repository::{Pin, VersionSpec};
 use crate::git::command::GitCommand;
 use crate::git::output::{
     is_auth_error, is_network_error, is_repo_not_found, parse_branch_name, parse_rev,
@@ -17,6 +17,15 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 
 /// Number of retry attempts for network operations.
 const DEFAULT_RETRIES: u32 = 3;
+
+/// What a checkout does with uncommitted changes when it moves to another commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalChanges {
+    /// Keep them; git refuses the checkout when they would be overwritten
+    Keep,
+    /// Overwrite them (`git checkout --force`)
+    Discard,
+}
 
 /// Git client configuration.
 #[derive(Debug, Clone)]
@@ -145,12 +154,86 @@ impl GitClient {
             Err(err) => return Err(err),
         }
 
-        // For rev, checkout the specific commit
+        // The clone is at the default branch; a rev may be on no branch, so it is fetched when
+        // the clone lacks it.
         if let VersionSpec::Rev(rev) = version {
-            self.checkout_rev(target, rev)?;
+            self.check_out_pin(target, &Pin::Rev(rev.clone()), LocalChanges::Keep)?;
         }
 
         Ok(())
+    }
+
+    /// Check out the commit `pin` names on a detached HEAD and return it, verified to be HEAD.
+    ///
+    /// When the checkout lacks the commit it is fetched from origin first: a full hash on its
+    /// own, which reaches commits no branch has (GitHub serves any commit by its hash); an
+    /// abbreviated hash with every branch and tag; a tag by its name.
+    pub fn check_out_pin(
+        &self,
+        repo_path: &Path,
+        pin: &Pin,
+        local_changes: LocalChanges,
+    ) -> GitResult<String> {
+        self.ensure_git_repo(repo_path)?;
+
+        let reference = pin.reference();
+        let commit = match self.resolve_commit(repo_path, &reference) {
+            Ok(commit) => commit,
+            Err(_) => {
+                self.fetch_pin(repo_path, pin)?;
+
+                self.resolve_commit(repo_path, &reference)
+                    .map_err(|_| GitError::PinNotFound {
+                        pin: pin.to_string(),
+                    })?
+            }
+        };
+
+        let mut checkout = GitCommand::new("checkout")
+            .work_dir(repo_path)
+            .flag("--quiet")
+            .flag("--detach");
+        if local_changes == LocalChanges::Discard {
+            checkout = checkout.flag("--force");
+        }
+        self.run_command(self.apply_config(checkout.arg(&commit)))?;
+
+        let head = self.get_head_rev(repo_path)?;
+        if head != commit {
+            return Err(GitError::PinNotReached {
+                pin: pin.to_string(),
+                commit,
+                head,
+            });
+        }
+
+        Ok(commit)
+    }
+
+    /// Fetch the commit `pin` names from origin.
+    fn fetch_pin(&self, repo_path: &Path, pin: &Pin) -> GitResult<()> {
+        match pin {
+            Pin::Rev(rev) => {
+                if self.fetch_remote(repo_path, "origin", Some(rev)).is_ok() {
+                    return Ok(());
+                }
+
+                // An abbreviated hash cannot be fetched by itself; it is found among every
+                // branch and tag.
+                let every_branch_and_tag = GitCommand::new("fetch")
+                    .work_dir(repo_path)
+                    .flag("--tags")
+                    .arg("origin");
+                self.run_command_with_retry(self.apply_config(every_branch_and_tag))?;
+
+                Ok(())
+            }
+            Pin::Tag(tag) => {
+                let tag_refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
+
+                self.fetch_remote(repo_path, "origin", Some(&tag_refspec))
+            }
+        }
     }
 
     /// Clone a repository branch, or create it from the default branch if it is missing upstream.
@@ -279,14 +362,9 @@ impl GitClient {
             }
             VersionSpec::Rev(rev) => {
                 self.fetch_remote(target, "origin", None)?;
-                self.run_command(
-                    self.apply_config(
-                        GitCommand::new("checkout")
-                            .work_dir(target)
-                            .flag("--force")
-                            .arg(rev),
-                    ),
-                )?;
+                // The directory has files of its own, so the checkout overwrites what is in the
+                // way, as the other versions do.
+                self.check_out_pin(target, &Pin::Rev(rev.clone()), LocalChanges::Discard)?;
             }
         }
 

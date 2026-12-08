@@ -40,7 +40,7 @@ fn sync_can_create_missing_configured_branch_from_default_branch(
 }
 
 #[test]
-fn sync_without_create_missing_branches_preserves_missing_branch_failure(
+fn sync_without_create_missing_branches_fails_on_a_missing_branch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = TempDir::new()?;
     let root = temp_dir.path();
@@ -60,18 +60,17 @@ fn sync_without_create_missing_branches_preserves_missing_branch_failure(
         .current_dir(&workspace)
         .arg("sync")
         .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "mctl sync command should report per-repository failures without crashing\nstdout:\n{}\nstderr:\n{}",
+        !output.status.success(),
+        "mctl sync should fail when a repository fails\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        stderr
     );
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("1 failed"),
-        "expected failed summary in stdout, got:\n{}",
-        stdout
+        stderr.contains("1 of 1 repositories failed") && stderr.contains("repo: "),
+        "expected the failed repository named in stderr, got:\n{}",
+        stderr
     );
     assert!(!workspace.join("repo/.git").exists());
 

@@ -33,6 +33,36 @@ impl std::fmt::Display for VersionSpec {
     }
 }
 
+/// What a repository pinned by `rev` or `tag` must be checked out at: one commit, whichever
+/// branch moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pin {
+    /// A commit hash, full or abbreviated
+    Rev(String),
+    /// A tag, which names the commit it points at
+    Tag(String),
+}
+
+impl Pin {
+    /// The reference `git rev-parse` resolves to the pinned commit. A tag is named in full, so a
+    /// branch of the same name cannot stand in for it.
+    pub fn reference(&self) -> String {
+        match self {
+            Pin::Rev(rev) => rev.clone(),
+            Pin::Tag(tag) => format!("refs/tags/{}", tag),
+        }
+    }
+}
+
+impl std::fmt::Display for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pin::Rev(rev) => write!(f, "rev {}", rev),
+            Pin::Tag(tag) => write!(f, "tag {}", tag),
+        }
+    }
+}
+
 /// Helper function for serde skip_serializing_if
 fn is_false(value: &bool) -> bool {
     !*value
@@ -143,6 +173,18 @@ impl Repository {
         }
     }
 
+    /// The pin of a repository pinned by `rev` or `tag`; none for one that follows a branch.
+    pub fn pin(&self) -> Option<Pin> {
+        if let Some(rev) = &self.rev {
+            return Some(Pin::Rev(rev.clone()));
+        }
+        if let Some(tag) = &self.tag {
+            return Some(Pin::Tag(tag.clone()));
+        }
+
+        None
+    }
+
     /// Check if this repository is in a given workspace.
     pub fn is_in_workspace(&self, workspace: &str) -> bool {
         self.workspaces.iter().any(|w| w == workspace)
@@ -181,19 +223,24 @@ impl Repository {
 
     /// Resolve this repository path relative to the config file location.
     pub fn resolve_local_path(&self, config_path: &Path) -> PathBuf {
+        // `mirror.toml` given without a directory has the empty path as its parent, which
+        // names no directory; the current one is meant.
+        let config_directory = config_path
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+
+        self.resolve_local_path_in(config_directory)
+    }
+
+    /// Resolve this repository path relative to `root`, the directory the paths are laid out in.
+    pub fn resolve_local_path_in(&self, root: &Path) -> PathBuf {
         let repo_path = Path::new(&self.path);
         if repo_path.is_absolute() {
-            repo_path.to_path_buf()
-        } else {
-            // `mirror.toml` given without a directory has the empty path as its parent, which
-            // names no directory; the current one is meant.
-            let config_directory = config_path
-                .parent()
-                .filter(|directory| !directory.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-
-            config_directory.join(repo_path)
+            return repo_path.to_path_buf();
         }
+
+        root.join(repo_path)
     }
 
     /// Get the repository name from the git URL.

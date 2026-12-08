@@ -37,6 +37,16 @@ pub enum GitError {
     #[error("Revision not found: {rev}")]
     RevisionNotFound { rev: String },
 
+    #[error("{pin} names no commit, neither in the checkout nor on origin after a fetch")]
+    PinNotFound { pin: String },
+
+    #[error("HEAD is {head} after checking out {pin}, not its commit {commit}")]
+    PinNotReached {
+        pin: String,
+        commit: String,
+        head: String,
+    },
+
     #[error("Merge conflict detected")]
     MergeConflict,
 

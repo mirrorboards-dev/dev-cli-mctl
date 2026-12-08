@@ -13,14 +13,20 @@ struct Pin<'a> {
     head: String,
 }
 
-/// Set `rev` of every repository the configuration pins to a commit (or only
-/// of `paths`) to the HEAD of the checkout at the same path under `workspace`.
+/// Move the `rev` of every entry of the configuration (or only of `paths`) to the HEAD of the
+/// checkout at the same path under `workspace`.
 ///
-/// Used before a release whose `.github-images/mirror.toml` pins its sources,
-/// so the release builds what was tested in the workspace. Every checkout is
-/// fetched first and must be clean and level with its upstream: a pin never
-/// names a commit that exists only locally or one the branch has moved past.
-/// Nothing is written unless every checkout passes.
+/// Used before a release whose configuration pins its sources (`.github-images/mirror.toml`,
+/// x's `release/mirror.toml`), so the release builds what was tested in the workspace. Every
+/// checkout is fetched first and must be clean and level with its upstream: a pin never names a
+/// commit that exists only locally or one the branch has moved past. Nothing is written unless
+/// every checkout passes.
+///
+/// pin moves pins; it never makes one. Without `paths` every entry is meant to be pinned: an
+/// entry with a `rev` is pinned, an entry pinned by `tag` names a release and is skipped with a
+/// line that says so, and an entry with neither (one that follows a branch) stops pin, which
+/// names every such entry and writes nothing, since a release would build it from a moving
+/// branch. A path given by name must have a `rev`.
 pub fn execute(config_path: &str, workspace: &str, paths: &[String]) -> Result<()> {
     let config_file = Path::new(config_path);
     let workspace = Path::new(workspace);
@@ -48,16 +54,61 @@ pub fn execute(config_path: &str, workspace: &str, paths: &[String]) -> Result<(
         }
     }
 
-    let pinned: Vec<&RepositoryWithSource> = resolved
-        .repositories
-        .iter()
-        .filter(|entry| entry.repository.rev.is_some())
-        .filter(|entry| wanted.is_empty() || wanted.contains(&entry.repository.path.as_str()))
-        .collect();
+    let mut pinned: Vec<&RepositoryWithSource> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut without_rev = Vec::new();
+
+    for entry in &resolved.repositories {
+        let repository = &entry.repository;
+        let path = repository.path.as_str();
+
+        let is_named = wanted.contains(&path);
+        if !wanted.is_empty() && !is_named {
+            continue;
+        }
+
+        if repository.rev.is_some() {
+            pinned.push(entry);
+            continue;
+        }
+
+        match (&repository.tag, &repository.branch) {
+            (Some(tag), _) if !is_named => {
+                skipped.push(format!(
+                    "{path}: pinned by tag {tag}, which names a release"
+                ));
+            }
+            (Some(tag), _) => {
+                without_rev.push(format!("{path}: pinned by tag {tag}, not by a rev"));
+            }
+            (None, Some(branch)) => {
+                without_rev.push(format!("{path}: follows branch {branch}"));
+            }
+            (None, None) => {
+                without_rev.push(format!("{path}: follows the default branch"));
+            }
+        }
+    }
+
+    if !without_rev.is_empty() {
+        bail!(
+            "Nothing pinned; pin moves the rev of an entry, and these entries have none:\n  {}\n\
+             An entry of a pinned configuration gets its first rev from \
+             `mctl add --config {} --rev <commit>`",
+            without_rev.join("\n  "),
+            config_path
+        );
+    }
+
+    for line in &skipped {
+        print_info(&format!("Skipped {line}; pin moves revs only"));
+    }
 
     if pinned.is_empty() {
-        print_info("No repository is pinned to a rev; nothing to do");
-        return Ok(());
+        bail!(
+            "Nothing pinned; no repository of {} is pinned by rev",
+            config_path
+        );
     }
 
     let git = GitClient::new();

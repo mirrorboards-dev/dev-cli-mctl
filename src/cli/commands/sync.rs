@@ -1,73 +1,172 @@
-//! Sync command - clone/pull repositories.
+//! Sync command - clone the repositories and bring the pinned ones to their pins.
+//!
+//! A repository that follows a branch is cloned when it is missing and otherwise left as it is:
+//! the checkouts of a workspace are where people work. A repository pinned by `rev` or `tag`
+//! ends at exactly the commit of its pin, cloned now or before, so a layout built from pins
+//! builds what the pins name. A repository that fails fails the whole sync.
 
-use crate::cli::commands::{print_error, print_info, print_success, print_warning};
+use crate::cli::commands::{print_info, print_success};
 use crate::core::config::MirrorConfig;
 use crate::core::error::ConfigError;
-use crate::core::repository::Repository;
-use crate::git::GitClient;
-use anyhow::{bail, Result};
+use crate::core::repository::{Pin, Repository, VersionSpec};
+use crate::git::{GitClient, LocalChanges};
+use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressStyle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub fn execute(
-    config_path: &str,
-    workspace: Option<String>,
-    repository_path: Option<String>,
-    dry_run: bool,
-    _force: bool,
-    create_missing_branches: bool,
-    _verbose: bool,
-) -> Result<()> {
+pub struct SyncOptions {
+    /// Sync only the repositories of this workspace
+    pub workspace: Option<String>,
+    /// Sync only the repository with this path
+    pub repository_path: Option<String>,
+    /// Lay the repositories out under this root instead of the configuration's directory
+    pub into: Option<PathBuf>,
+    /// Say what would be done and do nothing
+    pub dry_run: bool,
+    /// What a checkout that has to move to its pin does with uncommitted changes
+    pub local_changes: LocalChanges,
+    /// Create a configured branch that origin lacks from the default branch
+    pub create_missing_branches: bool,
+}
+
+/// What became of one repository.
+enum Synced {
+    /// Cloned, following a branch
+    Cloned,
+    /// Cloned and at the commit of its pin
+    ClonedAtPin { commit: String },
+    /// The files of a flat repository copied in
+    CopiedFlat,
+    /// Already cloned and following a branch: left as it is
+    LeftAsItIs,
+    /// Already cloned and brought to the commit of its pin
+    BroughtToPin(PinReached),
+}
+
+/// How a checkout reached the commit of its pin.
+enum PinReached {
+    /// It was there already
+    Already { commit: String },
+    /// It moved there from `from` (none when it had no commit yet)
+    Moved { from: Option<String>, to: String },
+}
+
+impl PinReached {
+    fn commit(&self) -> &str {
+        match self {
+            PinReached::Already { commit } => commit,
+            PinReached::Moved { to, .. } => to,
+        }
+    }
+}
+
+pub fn execute(config_path: &str, options: &SyncOptions) -> Result<()> {
     let config_file = Path::new(config_path);
 
     if !config_file.exists() {
-        print_error(&format!("Configuration file not found: {}", config_path));
-        return Ok(());
+        bail!(
+            "Configuration file not found: {}; nothing synced",
+            config_path
+        );
     }
 
     let git = GitClient::new();
+    git.check_git_available()
+        .map_err(|error| anyhow!("Git is not available, so nothing can be synced: {error}"))?;
 
-    // Check git is available
-    if let Err(e) = git.check_git_available() {
-        print_error(&format!("Git is not available: {}", e));
-        return Ok(());
-    }
-
-    let config = load_sync_config(config_file, &git, dry_run, create_missing_branches)?;
-
-    // Filter repositories
-    let repos: Vec<&Repository> = if let Some(path) = &repository_path {
-        // Shell completion leaves a trailing slash on directory names.
-        let path = path.trim_end_matches('/');
-
-        let Some(repo) = config.find_by_path(path) else {
-            bail!("No repository with path {} in {}", path, config_path);
-        };
-        vec![repo]
-    } else if let Some(ws) = &workspace {
-        config.filter_by_workspace(ws)
-    } else {
-        config.repositories.iter().collect()
-    };
+    let config = load_sync_config(config_file, &git, options)?;
+    let repos = select_repositories(&config, config_path, options)?;
 
     if repos.is_empty() {
-        if let Some(ws) = &workspace {
-            println!("No repositories in workspace '{}'", ws);
+        if let Some(workspace) = &options.workspace {
+            println!("No repositories in workspace '{}'", workspace);
         } else {
             println!("No repositories configured");
         }
         return Ok(());
     }
 
-    // Print header
-    if let Some(path) = &repository_path {
+    print_header(&repos, options);
+
+    if options.dry_run {
+        for repo in &repos {
+            let local_path = local_path_of(repo, config_file, options);
+            println!(
+                "{} {} - {}",
+                "→".blue(),
+                repo.path,
+                planned_sync(&git, repo, &local_path)
+            );
+        }
+
+        println!();
+        print_info("Dry run complete - no changes made");
+        return Ok(());
+    }
+
+    let mut synced_count = 0;
+    let mut failures = Vec::new();
+
+    for repo in &repos {
+        let local_path = local_path_of(repo, config_file, options);
+
+        match sync_repository(&git, repo, &local_path, options) {
+            Ok(synced) => {
+                println!("{} {} - {}", "✓".green(), repo.path, describe(&synced));
+                synced_count += 1;
+            }
+            Err(error) => {
+                println!("{} {} - failed: {error:#}", "✗".red(), repo.path);
+                failures.push(format!("{}: {error:#}", repo.path));
+            }
+        }
+    }
+
+    println!();
+    if !failures.is_empty() {
+        bail!(
+            "{} of {} repositories failed to sync, so the layout is incomplete:\n  {}",
+            failures.len(),
+            repos.len(),
+            failures.join("\n  ")
+        );
+    }
+
+    print_success(&format!("Sync complete: {} repositories", synced_count));
+
+    Ok(())
+}
+
+fn select_repositories<'a>(
+    config: &'a MirrorConfig,
+    config_path: &str,
+    options: &SyncOptions,
+) -> Result<Vec<&'a Repository>> {
+    if let Some(path) = &options.repository_path {
+        // Shell completion leaves a trailing slash on directory names.
+        let path = path.trim_end_matches('/');
+
+        let Some(repo) = config.find_by_path(path) else {
+            bail!("No repository with path {} in {}", path, config_path);
+        };
+        return Ok(vec![repo]);
+    }
+
+    if let Some(workspace) = &options.workspace {
+        return Ok(config.filter_by_workspace(workspace));
+    }
+
+    Ok(config.repositories.iter().collect())
+}
+
+fn print_header(repos: &[&Repository], options: &SyncOptions) {
+    if let Some(path) = &options.repository_path {
         println!("{} {}", "Syncing repository:".bold(), path.cyan());
-    } else if let Some(ws) = &workspace {
+    } else if let Some(workspace) = &options.workspace {
         println!(
             "{} {} ({} repositories)",
             "Syncing workspace:".bold(),
-            ws.cyan(),
+            workspace.cyan(),
             repos.len()
         );
     } else {
@@ -78,137 +177,174 @@ pub fn execute(
         );
     }
 
-    if dry_run {
+    if let Some(into) = &options.into {
+        println!("into {}", into.display().to_string().cyan());
+    }
+    if options.dry_run {
         println!("{}", "(dry run)".yellow());
     }
     println!();
+}
 
-    let mut success_count = 0;
-    let mut skip_count = 0;
-    let mut error_count = 0;
+/// Where a repository is laid out: under `--into` when given, else beside the configuration.
+fn local_path_of(repo: &Repository, config_file: &Path, options: &SyncOptions) -> PathBuf {
+    match &options.into {
+        Some(root) => repo.resolve_local_path_in(root),
+        None => repo.resolve_local_path(config_file),
+    }
+}
 
-    for repo in repos {
-        let local_path = repo.resolve_local_path(config_file);
-        let version = repo.version_spec();
+/// A checkout is cloned when its directory is a repository's root. A directory inside another
+/// checkout (a flat repository's target, or a path laid out in a mirror's root checkout) is not,
+/// though git commands run in it would reach the outer repository.
+fn is_cloned(local_path: &Path) -> bool {
+    local_path.join(".git").exists()
+}
 
-        // Create progress spinner
-        let pb = ProgressBar::new_spinner();
-        pb.set_style(
-            ProgressStyle::default_spinner()
-                .template("{spinner:.blue} {msg}")
-                .unwrap(),
-        );
-        pb.enable_steady_tick(std::time::Duration::from_millis(100));
-        pb.set_message(format!("{} ({})", repo.path, version));
+fn planned_sync(git: &GitClient, repo: &Repository, local_path: &Path) -> String {
+    let cloned = is_cloned(local_path);
 
-        if dry_run {
-            if local_path.exists() && git.is_git_repository(&local_path) {
-                pb.finish_with_message(format!("{} {} - would pull", "→".blue(), repo.path));
-            } else {
-                pb.finish_with_message(format!(
-                    "{} {} - would clone from {}",
-                    "→".blue(),
-                    repo.path,
-                    repo.git
-                ));
-            }
-            continue;
+    match (cloned, repo.pin()) {
+        (false, Some(pin)) => format!("would clone from {} at its {}", repo.git, pin),
+        (false, None) => format!("would clone from {}", repo.git),
+        (true, Some(pin)) if is_at_pin(git, local_path, &pin) => {
+            format!("at its {}; would be left as it is", pin)
         }
+        (true, Some(pin)) => format!("would bring the checkout to its {}", pin),
+        (true, None) => "already cloned; would be left as it is".to_string(),
+    }
+}
 
-        // Check if repo exists - skip if already cloned. Flat repos are synced
-        // into directories that may live inside another checkout (e.g. CI), so
-        // only treat them as cloned when the target itself is a repo root —
-        // `is_git_repository` would also match a parent work tree.
-        let already_cloned = if repo.flat {
-            local_path.join(".git").exists()
-        } else {
-            local_path.exists() && git.is_git_repository(&local_path)
-        };
+/// Whether HEAD is the commit of the pin. A checkout that lacks the pinned commit, or has no
+/// commit yet, is not at its pin.
+fn is_at_pin(git: &GitClient, local_path: &Path, pin: &Pin) -> bool {
+    let head = git.get_head_rev(local_path);
+    let pinned_commit = git.resolve_commit(local_path, &pin.reference());
 
+    match (head, pinned_commit) {
+        (Ok(head), Ok(pinned_commit)) => head == pinned_commit,
+        _ => false,
+    }
+}
+
+fn describe(synced: &Synced) -> String {
+    match synced {
+        Synced::Cloned => "cloned".to_string(),
+        Synced::ClonedAtPin { commit } => format!("cloned at its pin {}", short(commit)),
+        Synced::CopiedFlat => "synced (flat)".to_string(),
+        Synced::LeftAsItIs => "skipped (already cloned)".to_string(),
+        Synced::BroughtToPin(PinReached::Already { commit }) => {
+            format!("at its pin {}", short(commit))
+        }
+        Synced::BroughtToPin(PinReached::Moved { from, to }) => {
+            let from = from.as_deref().map(short).unwrap_or("no commit");
+            format!("moved from {} to its pin {}", from, short(to))
+        }
+    }
+}
+
+fn sync_repository(
+    git: &GitClient,
+    repo: &Repository,
+    local_path: &Path,
+    options: &SyncOptions,
+) -> Result<Synced> {
+    let already_cloned = is_cloned(local_path);
+
+    if repo.flat {
         if already_cloned {
-            pb.finish_with_message(format!(
-                "{} {} - skipped (already cloned)",
-                "→".blue(),
-                repo.path
-            ));
-            skip_count += 1;
-            continue;
-        } else if repo.flat {
-            match flat_sync(&git, repo, &local_path, &version) {
-                Ok(_) => {
-                    pb.finish_with_message(format!(
-                        "{} {} - synced (flat)",
-                        "✓".green(),
-                        repo.path
-                    ));
-                    success_count += 1;
-                }
-                Err(e) => {
-                    pb.finish_with_message(format!(
-                        "{} {} - flat sync failed: {}",
-                        "✗".red(),
-                        repo.path,
-                        e
-                    ));
-                    error_count += 1;
-                }
-            }
-        } else {
-            // Clone / bootstrap
-            match clone_repository(&git, repo, &local_path, &version, create_missing_branches) {
-                Ok(_) => {
-                    pb.finish_with_message(format!("{} {} - cloned", "✓".green(), repo.path));
-                    success_count += 1;
-                }
-                Err(e) => {
-                    pb.finish_with_message(format!(
-                        "{} {} - clone failed: {}",
-                        "✗".red(),
-                        repo.path,
-                        e
-                    ));
-                    error_count += 1;
-                }
-            }
+            return Ok(Synced::LeftAsItIs);
+        }
+
+        flat_sync(git, repo, local_path, &repo.version_spec())?;
+        return Ok(Synced::CopiedFlat);
+    }
+
+    if !already_cloned {
+        clone_repository(
+            git,
+            repo,
+            local_path,
+            &repo.version_spec(),
+            options.create_missing_branches,
+        )?;
+    }
+
+    let Some(pin) = repo.pin() else {
+        if already_cloned {
+            return Ok(Synced::LeftAsItIs);
+        }
+        return Ok(Synced::Cloned);
+    };
+
+    // A fresh clone is checked against its pin too: the clone checked it out, this verifies it.
+    let reached = bring_to_pin(git, local_path, &pin, options.local_changes)?;
+
+    if !already_cloned {
+        return Ok(Synced::ClonedAtPin {
+            commit: reached.commit().to_string(),
+        });
+    }
+
+    Ok(Synced::BroughtToPin(reached))
+}
+
+/// Bring a cloned checkout to the commit of its pin, verified to be HEAD after.
+///
+/// A checkout already at that commit is left as it is, uncommitted changes included, since it
+/// is where the pin says. One that has to move must have no uncommitted changes, unless they are
+/// discarded (`--force`): a sync never loses work nobody asked it to drop.
+fn bring_to_pin(
+    git: &GitClient,
+    local_path: &Path,
+    pin: &Pin,
+    local_changes: LocalChanges,
+) -> Result<PinReached> {
+    // A repository cloned from an empty origin has no HEAD commit yet.
+    let head = git.get_head_rev(local_path).ok();
+
+    if let Some(head) = &head {
+        if is_at_pin(git, local_path, pin) {
+            return Ok(PinReached::Already {
+                commit: head.clone(),
+            });
         }
     }
 
-    // Summary
-    println!();
-    if dry_run {
-        print_info("Dry run complete - no changes made");
-    } else {
-        let mut summary_parts = Vec::new();
-        if success_count > 0 {
-            summary_parts.push(format!("{} synced", success_count));
-        }
-        if skip_count > 0 {
-            summary_parts.push(format!("{} skipped", skip_count));
-        }
-        if error_count > 0 {
-            summary_parts.push(format!("{} failed", error_count));
-        }
+    if local_changes == LocalChanges::Keep {
+        let status = git
+            .status(local_path)
+            .with_context(|| format!("reading the status of {}", local_path.display()))?;
 
-        if error_count > 0 {
-            print_warning(&format!("Sync complete: {}", summary_parts.join(", ")));
-        } else {
-            print_success(&format!("Sync complete: {}", summary_parts.join(", ")));
+        if !status.is_clean() {
+            let at = head.as_deref().map(short).unwrap_or("no commit");
+            bail!(
+                "{} uncommitted changes, so the checkout stays at {} instead of its {}; \
+                 commit or discard them, or sync with --force to discard them",
+                status.files.len(),
+                at,
+                pin
+            );
         }
     }
 
-    Ok(())
+    let commit = git.check_out_pin(local_path, pin, local_changes)?;
+
+    Ok(PinReached::Moved {
+        from: head,
+        to: commit,
+    })
 }
 
 fn load_sync_config(
     config_file: &Path,
     git: &GitClient,
-    dry_run: bool,
-    create_missing_branches: bool,
+    options: &SyncOptions,
 ) -> Result<MirrorConfig> {
     match MirrorConfig::load(config_file) {
         Ok(config) => Ok(config),
-        Err(ConfigError::IncludeNotFound { .. }) if !dry_run => {
-            if bootstrap_top_level_repositories(config_file, git, create_missing_branches)? {
+        Err(ConfigError::IncludeNotFound { .. }) if !options.dry_run => {
+            if bootstrap_top_level_repositories(config_file, git, options)? {
                 print_info("Bootstrapped top-level repositories for include resolution");
             }
             Ok(MirrorConfig::load(config_file)?)
@@ -220,15 +356,15 @@ fn load_sync_config(
 fn bootstrap_top_level_repositories(
     config_file: &Path,
     git: &GitClient,
-    create_missing_branches: bool,
+    options: &SyncOptions,
 ) -> Result<bool> {
     let raw_config = MirrorConfig::load_raw(config_file)?;
     let mut bootstrapped = false;
 
     for repo in &raw_config.repositories {
-        let local_path = repo.resolve_local_path(config_file);
+        let local_path = local_path_of(repo, config_file, options);
 
-        if local_path.exists() && git.is_git_repository(&local_path) {
+        if is_cloned(&local_path) {
             continue;
         }
 
@@ -237,8 +373,9 @@ fn bootstrap_top_level_repositories(
             repo,
             &local_path,
             &repo.version_spec(),
-            create_missing_branches,
-        )?;
+            options.create_missing_branches,
+        )
+        .with_context(|| format!("cloning {}, which the includes need", repo.path))?;
         bootstrapped = true;
     }
 
@@ -253,7 +390,7 @@ fn flat_sync(
     git: &GitClient,
     repo: &Repository,
     local_path: &Path,
-    version: &crate::core::repository::VersionSpec,
+    version: &VersionSpec,
 ) -> Result<()> {
     let tmp = std::env::temp_dir().join(format!(
         "mctl-flat-{}-{}",
@@ -299,11 +436,11 @@ fn clone_repository(
     git: &GitClient,
     repo: &Repository,
     local_path: &Path,
-    version: &crate::core::repository::VersionSpec,
+    version: &VersionSpec,
     create_missing_branches: bool,
 ) -> Result<()> {
     match (repo.path == ".", create_missing_branches, version) {
-        (true, true, crate::core::repository::VersionSpec::Branch(branch)) => {
+        (true, true, VersionSpec::Branch(branch)) => {
             git.clone_into_existing_dir_or_create_branch(
                 &repo.git,
                 local_path,
@@ -314,7 +451,7 @@ fn clone_repository(
         (true, _, _) => {
             git.clone_into_existing_dir(&repo.git, local_path, version)?;
         }
-        (false, true, crate::core::repository::VersionSpec::Branch(branch)) => {
+        (false, true, VersionSpec::Branch(branch)) => {
             git.clone_or_create_branch(&repo.git, local_path, branch, !repo.skip_push)?;
         }
         (false, _, _) => {
@@ -323,4 +460,8 @@ fn clone_repository(
     }
 
     Ok(())
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(7)]
 }

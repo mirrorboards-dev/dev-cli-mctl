@@ -103,18 +103,27 @@ pub fn execute(cli: Cli) -> Result<()> {
         Commands::Sync {
             workspace,
             path,
+            into,
             dry_run,
             force,
             create_missing_branches,
-        } => sync::execute(
-            &cli.config,
-            workspace,
-            path,
-            dry_run,
-            force,
-            create_missing_branches,
-            cli.verbose,
-        ),
+        } => {
+            let local_changes = if force {
+                crate::git::LocalChanges::Discard
+            } else {
+                crate::git::LocalChanges::Keep
+            };
+            let options = sync::SyncOptions {
+                workspace,
+                repository_path: path,
+                into: into.map(std::path::PathBuf::from),
+                dry_run,
+                local_changes,
+                create_missing_branches,
+            };
+
+            sync::execute(&cli.config, &options)
+        }
         Commands::Status {
             workspace,
             detailed,

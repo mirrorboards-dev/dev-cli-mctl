@@ -36,6 +36,7 @@ mctl sync                    # all
 mctl sync api                # only the api workspace
 mctl sync --path apps/org/app  # only one repository
 mctl sync --create-missing-branches  # if the configured branch doesn't exist remotely, create it from the default one
+mctl sync --config release/mirror.toml --into ../layout  # lay the entries out under another root
 
 # Status
 mctl status
@@ -92,10 +93,10 @@ workspaces = ["external"]
 | `mctl remove <path>` | Remove a repository from whichever file defines it |
 | `mctl move <path> <new path> [--include <file>]` | Move a repository's checkout and entry to a new path, into another include file when given |
 | `mctl set-url <path> <url>` | Point a repository at a new git URL in whichever file defines it and in the `origin` of its checkout |
-| `mctl pin --from <workspace> [path…]` | Set `rev` of pinned repositories to the HEAD of their checkouts in a workspace; every checkout must be clean and level with its upstream after a fetch, or nothing changes |
+| `mctl pin --from <workspace> [path…]` | Move the `rev` of pinned repositories to the HEAD of their checkouts in a workspace; every checkout must be clean and level with its upstream after a fetch, and every entry must have a rev (one pinned by tag is skipped and reported), or nothing changes; see [Pins](#pins) |
 | `mctl show <path>` | Repository details |
 | `mctl validate` | Validate the configuration |
-| `mctl sync [workspace]` | Synchronization (clone/pull); `--path <path>` syncs one repository; `--create-missing-branches` creates the branch from the default one when the configured branch doesn't exist remotely |
+| `mctl sync [workspace]` | Clone missing repositories and bring those pinned by `rev` or `tag` to their pins; fails when any repository fails; `--path <path>` syncs one repository; `--into <root>` lays the entries out under another root; `--force` discards uncommitted changes of a checkout that has to move to its pin; `--create-missing-branches` creates the branch from the default one when the configured branch doesn't exist remotely; see [Pins](#pins) |
 | `mctl status [workspace]` | Repository status |
 | `mctl diff [workspace]` | Diff of changes |
 | `mctl save [workspace]` | Commit and push changes |
@@ -171,6 +172,35 @@ sections stay as they were. Comment lines directly above a `[[repositories]]`
 entry belong to it and are removed with it; text separated from the entry by a
 blank line, such as the description at the top of a file, stays.
 
+## Pins
+
+An entry pinned by `rev` or `tag` names one commit. `mctl sync` leaves every pinned checkout at
+exactly that commit, on a detached HEAD, whether it clones the repository now or it was cloned
+before: a commit the checkout lacks is fetched from origin (a full hash on its own, so also a
+commit no branch has), then checked out, and HEAD is verified to be it. A checkout already at
+its pin is left as it is. One that has to move but has uncommitted changes fails the sync and
+stays where it is, unless `--force` discards the changes. An entry that follows a branch is
+cloned when missing and otherwise left alone: sync never pulls or switches branches.
+
+`mctl sync` fails when any repository fails: it syncs the others, then ends non-zero and names
+every repository that failed and why. A configuration file that is missing fails it too.
+
+`--into <root>` lays the entries out under `<root>` instead of the configuration's directory,
+so a configuration kept inside a repository can lay out a mirror elsewhere without being copied
+there:
+
+```bash
+# x's release: the root of the mirror and every repository of the closure at their pins
+mctl sync --config mirror/mirrorboards/mirrorboards-x/x/release/mirror.toml --into mirror
+```
+
+`mctl pin --from <workspace>` moves pins; it never makes one. Without paths every entry of the
+configuration is meant to be pinned: each entry with a `rev` gets the commit of its checkout; an
+entry pinned by `tag` names a release, so it is skipped with a line that says so; an entry with
+neither follows a branch, which a release would build from wherever the branch is, so pin stops,
+names every such entry and writes nothing. A new entry of a pinned configuration gets its first
+rev from `mctl add --config <file> --rev <commit>`. A path given by name must have a `rev`.
+
 ## Remote Config
 
 Synchronize configuration between machines:
@@ -195,7 +225,7 @@ mctl snapshot                          # → mirror.snapshot.toml
 mctl snapshot --output prod.toml       # → prod.toml
 mctl snapshot api                      # only the api workspace
 
-# Restore from a snapshot
+# Restore from a snapshot: every checkout goes to its commit
 mctl --config mirror.snapshot.toml sync
 ```
 
@@ -263,7 +293,7 @@ tego, co ktoś kiedyś lokalnie zbudował.
 
 ### Te dwie komendy KOŃCZĄ SIĘ NIEZEROWO
 
-W odróżnieniu od reszty mctl. Znalezisko, które nie wywraca wywołania,
+Tak jak `sync` i `pin`. Znalezisko, które nie wywraca wywołania,
 przechodzi niezauważone — a od połykania błędów zaczęło się gnicie
 kontekstów obrazów.
 

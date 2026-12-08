@@ -115,13 +115,15 @@ pub enum Commands {
         git: String,
     },
 
-    /// Pin repositories to the commits their checkouts in a workspace have (before a release)
+    /// Move the rev of pinned repositories to the commits their checkouts in a workspace have
+    /// (before a release). Without paths every entry must have a rev, except one pinned by tag,
+    /// which is skipped and reported
     Pin {
         /// Workspace whose checkouts give the commits, e.g. the mirror root
         #[arg(long)]
         from: String,
 
-        /// Paths of the repositories to pin; every pinned repository when none
+        /// Paths of the repositories to pin, each with a rev; every entry when none
         paths: Vec<String>,
     },
 
@@ -171,7 +173,7 @@ pub enum Commands {
         workspace: Option<String>,
     },
 
-    /// Sync repositories (clone/pull)
+    /// Clone missing repositories and bring those pinned by rev or tag to their pins
     Sync {
         /// Filter by workspace
         workspace: Option<String>,
@@ -180,11 +182,17 @@ pub enum Commands {
         #[arg(long, conflicts_with = "workspace")]
         path: Option<String>,
 
+        /// Lay the repositories out under this root: entry paths are taken relative to it
+        /// instead of to the configuration's directory
+        #[arg(long)]
+        into: Option<String>,
+
         /// Dry run - show what would be done
         #[arg(long)]
         dry_run: bool,
 
-        /// Force sync even if there are local changes
+        /// Discard uncommitted changes of a checkout that has to move to its pin (rev or tag);
+        /// without it such a checkout fails the sync
         #[arg(short, long)]
         force: bool,
 
