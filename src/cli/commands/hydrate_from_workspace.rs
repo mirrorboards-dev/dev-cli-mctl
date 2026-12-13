@@ -1,5 +1,6 @@
 //! `mctl hydrate <dir> --into <layout> --from-workspace`: lays out a directory's closure in
-//! another root, as local clones of this workspace's checkouts.
+//! another root, as local clones of this workspace's checkouts, the workspace's own root
+//! included.
 //!
 //! The closure is computed in this workspace, where every repository is already checked out, so
 //! no fixed point is needed and nothing comes from the network. Each repository becomes a
@@ -7,6 +8,21 @@
 //! writes into it. Its remote `workspace` is the checkout, so any branch of the checkout can be
 //! taken, pushed or not; its remote `origin` is the repository's git URL, so a branch made in the
 //! layout is pushed where the workspace's own would be.
+//!
+//! The workspace's root is the manifest's repository whose path is `.`; it is laid out first, as
+//! a clone into the layout's root directory like any other, so the layout's root manifests are
+//! committed ones and the layout can show that they are pushed. A layout root that has no `.git`
+//! and is not empty is not a layout of this mctl and is refused: nothing is migrated.
+//!
+//! The root's members of a Cargo workspace are read from the file Cargo will read: the laid-out
+//! root's `Cargo.toml`, so `--ref .=` may name any branch or commit of the layout as well.
+//!
+//! Everything that does not depend on the members is refused before anything is written: no root
+//! in the manifest, a layout inside the workspace, a non-empty directory without `.git`, a
+//! directory no repository covers, a dead path in its closure, and a `--ref .=` that names no
+//! branch, tag or commit of the root. Only refusals that depend on the members come after the root
+//! is laid out: the root's manifest is not TOML, the closure of a member fails, a `--ref` of
+//! another path is outside the closure, or a nested clone fails. The root then stays laid out.
 //!
 //! A layout like this builds and tests code of any branch without running Cargo or pnpm in the
 //! workspace's checkouts, which other people work in.
@@ -18,11 +34,16 @@ use crate::core::repository::Repository;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::Colorize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// The remote of a layout clone that points at the workspace's checkout.
 const WORKSPACE_REMOTE: &str = "workspace";
+
+/// The path of the manifest's root repository.
+const ROOT_PATH: &str = ".";
 
 pub struct HydrateIntoOptions<'a> {
     /// The workspace-relative directory whose closure is laid out.
@@ -51,13 +72,28 @@ pub fn execute(config_path: &Path, options: &HydrateIntoOptions<'_>) -> Result<(
         .to_string();
     let refs = parse_refs(options.refs)?;
 
-    std::fs::create_dir_all(options.into)
-        .with_context(|| format!("cannot create {}", options.into.display()))?;
-    let into = options.into.canonicalize()?;
-    if into.starts_with(&workspace) {
+    let root = config
+        .repositories
+        .iter()
+        .find(|repository| repository.path == ROOT_PATH)
+        .ok_or_else(|| {
+            anyhow!("the manifest has no root repository (a [[repositories]] with path = \".\")")
+        })?;
+
+    // Nothing is written before these refusals. The layout may not exist yet, so its place is
+    // judged lexically from the working directory, by its nearest existing ancestor.
+    let target = absolute_lexical(options.into)?;
+    if is_inside(&target, &workspace)? {
         bail!(
             "the layout {} lies inside the workspace; Cargo would take the workspace's root manifest for it",
-            into.display()
+            options.into.display()
+        );
+    }
+
+    if target.exists() && !target.join(".git").exists() && !is_empty(&target)? {
+        bail!(
+            "{} is not a layout of this mctl (it has no .git and is not empty); lay it out anew in an empty directory",
+            options.into.display()
         );
     }
 
@@ -71,35 +107,65 @@ pub fn execute(config_path: &Path, options: &HydrateIntoOptions<'_>) -> Result<(
     };
     paths.insert(owner.path.clone());
 
+    if let Some(reference) = refs.get(ROOT_PATH) {
+        if !names_a_ref_of_the_root(&workspace, &target, reference) {
+            bail!("--ref .={reference} names no branch, tag or commit of the root");
+        }
+    }
+
+    std::fs::create_dir_all(&target)
+        .with_context(|| format!("cannot create {}", target.display()))?;
+    let into = target.canonicalize()?;
+
+    // The root goes first: the others are cloned into it, and git clones only into an empty
+    // directory. Its `--ref` is resolved here, in the layout, like any repository's, so a commit
+    // or branch that exists only in the layout works.
+    let taken = lay_out(
+        &workspace,
+        &into,
+        root,
+        refs.get(ROOT_PATH).map(String::as_str),
+    )?;
+    println!(
+        "  {} {} {}",
+        root.path,
+        taken.reference.bold(),
+        taken.commit.dimmed()
+    );
+
     // Cargo reads every member of the root's workspace, with its dependencies, whenever it builds
     // one of them or a crate that inherits from the root, so their closures come along.
-    for member in root_workspace_members(&workspace)? {
+    for member in root_workspace_members(&workspace, &into)? {
         let member_graph =
             closure(&workspace, &config, &member).map_err(|error| anyhow!("{error}"))?;
         paths.extend(member_graph.repos.keys().cloned());
         paths.insert(owner_of(&config, &member)?.path.clone());
     }
+    paths.remove(ROOT_PATH);
 
     for path in refs.keys() {
-        if !paths.contains(path) {
+        if path != ROOT_PATH && !paths.contains(path) {
             bail!("--ref names {path}, which is not in the closure of {dir}");
         }
     }
 
-    copy_root_files(&workspace, &into)?;
-
+    let mut laid_out = Vec::new();
     for path in &paths {
         let repository = config
             .repositories
             .iter()
             .find(|repository| &repository.path == path)
             .ok_or_else(|| anyhow!("the repository {path} is not in the manifest"))?;
-        let wanted = refs.get(path).map(String::as_str);
+        laid_out.push(repository);
+    }
+
+    for repository in laid_out {
+        let wanted = refs.get(&repository.path).map(String::as_str);
 
         let taken = lay_out(&workspace, &into, repository, wanted)?;
         println!(
             "  {} {} {}",
-            path,
+            repository.path,
             taken.reference.bold(),
             taken.commit.dimmed()
         );
@@ -109,16 +175,120 @@ pub fn execute(config_path: &Path, options: &HydrateIntoOptions<'_>) -> Result<(
         "the closure of {} lies in {}: {} repositories",
         dir.bold(),
         into.display(),
-        paths.len()
+        paths.len() + 1
     ));
 
     Ok(())
 }
 
-/// The members of the workspace's root `Cargo.toml`, a glob `dir/*` read as the directory's
-/// children with a manifest; none without a root manifest or workspace.
-fn root_workspace_members(workspace: &Path) -> Result<Vec<String>> {
-    let manifest_path = workspace.join("Cargo.toml");
+/// Whether `reference` is a branch, tag or commit the root will take: one of the layout's own
+/// root when there is one (or its `workspace` remote's branch), or of the workspace's root.
+fn names_a_ref_of_the_root(workspace: &Path, target: &Path, reference: &str) -> bool {
+    let commit = format!("{reference}^{{commit}}");
+    let remote_commit = format!("{WORKSPACE_REMOTE}/{reference}^{{commit}}");
+    let verify = |directory: &Path, spec: &str| {
+        git_succeeds(directory, &["rev-parse", "--verify", "--quiet", spec])
+    };
+
+    let in_layout =
+        target.join(".git").exists() && (verify(target, &commit) || verify(target, &remote_commit));
+
+    in_layout || verify(workspace, &commit)
+}
+
+/// `path` made absolute against the working directory, with `.` and `..` resolved as the system
+/// does: a `..` after an existing part follows that part's symlinks (it is `cd -P`); a part that
+/// does not exist yet is no symlink, so a `..` after it only drops it. A `..` after a dangling
+/// symlink cannot be resolved, so it is refused.
+fn absolute_lexical(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if resolved.exists() {
+                    resolved = resolved.canonicalize()?;
+                } else if std::fs::symlink_metadata(&resolved)
+                    .map(|metadata| metadata.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    bail!(
+                        "{} has `..` after a dangling symlink ({}); its place cannot be told",
+                        path.display(),
+                        resolved.display()
+                    );
+                }
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// Whether `target`, which may not exist yet, lies in `workspace`: by the canonical place of its
+/// nearest existing ancestor, and by the identity (device and inode) of every existing ancestor,
+/// which also catches a path through a firmlink or a bind mount.
+fn is_inside(target: &Path, workspace: &Path) -> Result<bool> {
+    let mut missing = Vec::new();
+    let mut existing = target;
+    while !existing.exists() {
+        let name = existing
+            .file_name()
+            .ok_or_else(|| anyhow!("{} has no existing ancestor", target.display()))?;
+        missing.push(name.to_owned());
+        existing = existing
+            .parent()
+            .ok_or_else(|| anyhow!("{} has no existing ancestor", target.display()))?;
+    }
+
+    let mut place = existing.canonicalize()?;
+    place.extend(missing.iter().rev());
+    if place.starts_with(workspace) {
+        return Ok(true);
+    }
+
+    shares_an_identity(&existing.canonicalize()?, workspace)
+}
+
+/// Whether an ancestor of `place` is the very directory `workspace` (the same device and inode),
+/// which a canonical path does not show when it passes a firmlink or a bind mount.
+#[cfg(unix)]
+fn shares_an_identity(place: &Path, workspace: &Path) -> Result<bool> {
+    let identity = |path: &Path| -> Result<(u64, u64)> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("cannot read the metadata of {}", path.display()))?;
+
+        Ok((metadata.dev(), metadata.ino()))
+    };
+
+    let workspace_identity = identity(workspace)?;
+    for ancestor in place.ancestors() {
+        if identity(ancestor)? == workspace_identity {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn shares_an_identity(_place: &Path, _workspace: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+/// The members of the laid-out root's `Cargo.toml`, the file Cargo reads; a glob `dir/*` is read
+/// as the workspace's directory's children with a manifest. None when the layout's root has no
+/// manifest or no workspace.
+fn root_workspace_members(workspace: &Path, layout_root: &Path) -> Result<Vec<String>> {
+    let manifest_path = layout_root.join("Cargo.toml");
     if !manifest_path.is_file() {
         return Ok(Vec::new());
     }
@@ -152,6 +322,22 @@ fn root_workspace_members(workspace: &Path) -> Result<Vec<String>> {
     }
 
     Ok(found)
+}
+
+fn is_empty(directory: &Path) -> Result<bool> {
+    let mut entries = std::fs::read_dir(directory)
+        .with_context(|| format!("cannot read {}", directory.display()))?;
+
+    Ok(entries.next().is_none())
+}
+
+/// Where a repository's directory lies under `root`; the root repository is `root` itself.
+fn directory_of(root: &Path, path: &str) -> PathBuf {
+    if path == ROOT_PATH {
+        root.to_path_buf()
+    } else {
+        root.join(path)
+    }
 }
 
 /// What a layout clone has checked out.
@@ -197,29 +383,6 @@ fn owner_of<'a>(config: &'a MirrorConfig, dir: &str) -> Result<&'a Repository> {
         .ok_or_else(|| anyhow!("no repository covers {dir}"))
 }
 
-/// Copies the files the workspace's root repository tracks (the root manifests, the mirror's
-/// configuration), overwriting older copies: the layout's root is the workspace's root as it is
-/// now.
-fn copy_root_files(workspace: &Path, into: &Path) -> Result<()> {
-    let tracked = git_output(workspace, &["ls-files", "-z"])?;
-
-    for file in tracked.split('\0').filter(|file| !file.is_empty()) {
-        let source = workspace.join(file);
-        if !source.is_file() {
-            continue;
-        }
-
-        let target = into.join(file);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(&source, &target)
-            .with_context(|| format!("cannot copy {} into the layout", file))?;
-    }
-
-    Ok(())
-}
-
 /// Clones a repository's checkout into the layout, or brings an existing clone to the wanted
 /// reference. A clone's own branches are never reset: a branch that exists in the clone only
 /// moves forward to the checkout's.
@@ -229,8 +392,8 @@ fn lay_out(
     repository: &Repository,
     wanted: Option<&str>,
 ) -> Result<Taken> {
-    let checkout = workspace.join(&repository.path);
-    let clone = into.join(&repository.path);
+    let checkout = directory_of(workspace, &repository.path);
+    let clone = directory_of(into, &repository.path);
 
     if !checkout.join(".git").exists() {
         bail!(

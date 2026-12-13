@@ -280,8 +280,20 @@ wskazane przez błąd i powtarza aż do punktu stałego (xbooks-api: 6 repo, 15 
 w innym korzeniu, jako kopie `git clone --shared` checkoutów tego workspace'u: bez sieci i bez
 zapisu w checkoutach. Kopia ma zdalne `workspace` (checkout) i `origin` (URL z manifestu), więc
 bierze dowolną gałąź checkoutu, także niewypchniętą, a gałąź zrobiona w układzie wypycha się tam,
-gdzie gałąź workspace'u. Do układu idą też pliki korzenia i domknięcia członków workspace'u
-Cargo z korzenia, bo Cargo czyta ich wszystkich. Katalog bez kodu (np. specyfikacja) idzie sam.
+gdzie gałąź workspace'u. Korzeń workspace'u (repozytorium z `path = "."` w manifeście; bez
+niego komenda kończy się błędem) idzie pierwszy, tak samo jako klon, więc jego `Cargo.toml` w
+układzie to zatwierdzona treść, a nie plik z katalogu roboczego; `--ref .=<ref>` bierze jego
+gałąź, tag lub commit, także istniejące tylko w układzie. Członkowie workspace'u Cargo są
+czytani z `Cargo.toml` korzenia układu, czyli z pliku, który czyta Cargo. `<układ>` bez `.git`
+musi być pusty, inaczej to nie jest układ tego mctl i komenda odmawia, niczego nie migrując;
+`<układ>` wewnątrz workspace'u też jest odrzucany, także przez symlink lub firmlink. Przed
+jakimkolwiek zapisem komenda odmawia też, gdy: manifest nie ma korzenia, żadne repozytorium nie
+obejmuje katalogu, domknięcie ma martwą ścieżkę albo `--ref .=` nie jest gałęzią, tagiem ani
+commitem korzenia. Dopiero po położeniu korzenia (który zostaje) odmawia z powodów zależnych od
+członków: `Cargo.toml` korzenia nie jest TOML, domknięcie członka się nie udaje, `--ref` innej
+ścieżki jest poza domknięciem albo klon zagnieżdżony zawodzi. Do układu idą też domknięcia
+członków workspace'u Cargo z korzenia, bo Cargo czyta ich wszystkich.
+Katalog bez kodu (np. specyfikacja) idzie sam.
 Kopia z niezatwierdzonymi zmianami zostaje, jak jest. Tak buduje się i testuje kod dowolnej
 gałęzi bez uruchamiania Cargo w checkoutach, w których pracują inni
 (`xsystem-xdeploy-runner/local/xdeploy-local.sh`).

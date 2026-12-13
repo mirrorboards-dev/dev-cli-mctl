@@ -141,17 +141,21 @@ pub enum Commands {
         /// Workspace-relative directory (e.g. applications/…/xbooks-api)
         dir: String,
 
-        /// Lay the closure out in this root instead of this workspace (with --from-workspace)
+        /// Lay the closure out in this root instead of this workspace (with --from-workspace);
+        /// the root becomes a clone of the workspace's root, so it must be empty or an earlier
+        /// layout
         #[arg(long, requires = "from_workspace")]
         into: Option<String>,
 
-        /// Clone the closure from this workspace's checkouts (`git clone --shared`), not from
-        /// the network; needs --into
+        /// Clone the closure, and the workspace's root (the repository with path `.`), from this
+        /// workspace's checkouts (`git clone --shared`), not from the network; needs --into
         #[arg(long, requires = "into")]
         from_workspace: bool,
 
         /// `path=ref`: the branch, tag or commit of a checkout to take (with --from-workspace);
-        /// repeatable. Without it a repository takes its checkout's current branch
+        /// `.=ref` names the root. Repeatable. Without it a new clone takes its checkout's current
+        /// branch; an existing clone stays where it is unless --ref names it, the root as any
+        /// other repository
         #[arg(long = "ref", requires = "from_workspace")]
         refs: Vec<String>,
     },
