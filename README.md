@@ -102,6 +102,7 @@ workspaces = ["external"]
 | `mctl save [workspace]` | Commit and push changes |
 | `mctl snapshot [workspace]` | Create a snapshot |
 | `mctl from-org <org>` | Generate mirror.toml from a GitHub organization (alias: `get-repos`) |
+| `mctl create-repos` | Create on GitHub, private and empty, the repositories that entries name but that do not exist yet (`--dry-run`, `--path`) |
 | `mctl config init <url>` | Initialize remote config |
 | `mctl config pull` | Pull config from remote |
 | `mctl config push` | Push config to remote |
@@ -312,3 +313,19 @@ kontekstów obrazów.
 Status lists repositories needing attention: local file changes, unpublished commits, missing upstreams, and incoming commits. The `Commits` column describes branch history independently of the `Files` column: `Up to date` can appear alongside uncommitted files, `Push` means outgoing commits, and `Pull` means incoming commits. Save commits and pushes local work; it does not pull incoming commits.
 
 Status compares branches with locally cached upstream references; run pull or fetch to refresh them. A clean working tree without an upstream is shown as `No upstream`, not synced. Save retries publishing such branches, and reports push failures with a nonzero exit code even when the local commit succeeded.
+
+## Creating the repositories a mirror names
+
+When a mirror is planned before its repositories exist, `create-repos` creates on GitHub every repository an entry names but GitHub does not have yet. Each one is private and empty; `mctl sync` clones it afterwards. It uses the GitHub CLI (`gh`) like `from-org`. Organizations are never created (GitHub creates them only in the browser): if the owner of a missing repository does not exist, the command stops before it creates anything.
+
+```bash
+# What would be created
+mctl create-repos --dry-run
+
+# Create every missing repository, then clone them
+mctl create-repos
+mctl sync
+
+# Only one entry
+mctl create-repos --path mirrorboards/aura-chain/aura-node
+```

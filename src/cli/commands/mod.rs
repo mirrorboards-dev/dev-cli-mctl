@@ -2,6 +2,7 @@
 
 pub mod add;
 pub mod config;
+pub mod create_repos;
 pub mod diff;
 pub mod from_org;
 pub mod graph;
@@ -156,6 +157,13 @@ pub fn execute(cli: Cli) -> Result<()> {
             pin_branch,
             include_archived,
             include_forks,
+        ),
+        Commands::CreateRepos { path, dry_run } => create_repos::execute(
+            &cli.config,
+            create_repos::CreateReposOptions {
+                path,
+                dry_run,
+            },
         ),
         Commands::Config(config_cmd) => match config_cmd {
             ConfigCommands::Init { git, branch, path } => {

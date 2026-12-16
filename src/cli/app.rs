@@ -288,6 +288,19 @@ pub enum Commands {
         include_forks: bool,
     },
 
+    /// Create on GitHub, private and empty, the repositories that entries name but that do not
+    /// exist yet (uses the `gh` CLI); a missing organization stops the run before anything is
+    /// created
+    CreateRepos {
+        /// Create only the repository of the entry with this path
+        #[arg(long)]
+        path: Option<String>,
+
+        /// Show what would be created, create nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Remote config management
     #[command(subcommand)]
     Config(ConfigCommands),
