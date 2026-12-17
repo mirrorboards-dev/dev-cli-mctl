@@ -630,7 +630,10 @@ pub fn find_including_config(config_path: &Path) -> Option<PathBuf> {
 
 /// Create a snapshot configuration from a list of repositories.
 ///
-/// Converts all repositories to use `rev` (commit hash) instead of branch/tag.
+/// Converts all repositories to use `rev` (commit hash) instead of branch/tag. The workspace
+/// root (`path = "."`) is left out: the snapshot is committed in the root, so the commit that
+/// carries it already pins the root, and any rev recorded for it would be the parent commit,
+/// which a restore would check out without the snapshot.
 pub fn create_snapshot(
     repositories: &[Repository],
     revisions: &[(String, String)], // (path, rev)
@@ -641,6 +644,7 @@ pub fn create_snapshot(
     let repos: Vec<Repository> = repositories
         .iter()
         .filter(|r| workspace_filter.map_or(true, |ws| r.is_in_workspace(ws)))
+        .filter(|r| !r.is_workspace_root())
         .map(|r| {
             let mut repo = r.clone();
             // Convert to rev-based
@@ -758,5 +762,23 @@ workspaces = ["api", "core"]
         assert_eq!(snapshot.repositories.len(), 2);
         assert!(snapshot.repositories[0].rev.is_some());
         assert!(snapshot.repositories[0].branch.is_none());
+    }
+
+    #[test]
+    fn test_create_snapshot_leaves_out_the_workspace_root() {
+        let repos = vec![
+            Repository::new("git@github.com:test/workspace.git", ".").with_branch("main"),
+            Repository::new("git@github.com:test/workspace.git", "./").with_branch("main"),
+            Repository::new("git@github.com:test/repo1.git", "repo1").with_branch("main"),
+        ];
+        let revisions = vec![
+            (".".to_string(), "000aaa".to_string()),
+            ("./".to_string(), "000aaa".to_string()),
+            ("repo1".to_string(), "abc123".to_string()),
+        ];
+
+        let snapshot = create_snapshot(&repos, &revisions, None);
+        let paths: Vec<_> = snapshot.repositories.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["repo1"]);
     }
 }

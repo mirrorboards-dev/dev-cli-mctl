@@ -185,6 +185,11 @@ impl Repository {
         None
     }
 
+    /// Whether this entry checks a repository out into the workspace root itself (`path = "."`).
+    pub fn is_workspace_root(&self) -> bool {
+        self.path.split('/').all(|part| part.is_empty() || part == ".")
+    }
+
     /// Check if this repository is in a given workspace.
     pub fn is_in_workspace(&self, workspace: &str) -> bool {
         self.workspaces.iter().any(|w| w == workspace)

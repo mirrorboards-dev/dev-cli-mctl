@@ -54,6 +54,14 @@ pub fn execute(
             }
         }
 
+        if repo.is_workspace_root() {
+            print_info(&format!(
+                "{}: workspace root, pinned by the commit that carries the snapshot",
+                repo.path
+            ));
+            continue;
+        }
+
         let local_path = repo.resolve_local_path(config_file);
 
         if !local_path.exists() || !git.is_git_repository(&local_path) {
