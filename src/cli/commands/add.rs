@@ -18,6 +18,10 @@ pub struct AddOptions {
     pub skip_push: bool,
     /// Include file, relative to the configuration, that receives the entry.
     pub include: Option<String>,
+    /// Comment written above the entry.
+    pub comment: Option<String>,
+    /// Description at the top of the include file; only for a file this command creates.
+    pub include_header: Option<String>,
 }
 
 pub fn execute(config_path: &str, options: AddOptions) -> Result<()> {
@@ -90,8 +94,18 @@ pub fn execute(config_path: &str, options: AddOptions) -> Result<()> {
         None => config_file.to_path_buf(),
     };
 
+    if options.include_header.is_some() && entry_file.exists() {
+        bail!(
+            "--include-header describes a new include file, but {} already exists",
+            entry_file.display()
+        );
+    }
+
     let mut entry_manager = ConfigManager::open(&entry_file)?;
-    entry_manager.add_repository(repo)?;
+    if let Some(ref header) = options.include_header {
+        entry_manager.set_description(header);
+    }
+    entry_manager.add_repository(repo, options.comment.as_deref())?;
     entry_manager.save()?;
 
     print_success(&format!("Added repository: {}", local_path));

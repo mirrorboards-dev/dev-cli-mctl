@@ -225,8 +225,14 @@ impl ConfigManager {
         })
     }
 
-    /// Add a repository to the configuration.
-    pub fn add_repository(&mut self, repo: Repository) -> ConfigResult<()> {
+    /// Give a file that holds no text yet its description: each line of the text becomes a
+    /// `#` line at the top of the file.
+    pub fn set_description(&mut self, text: &str) {
+        self.document.set_trailing(comment_lines(text));
+    }
+
+    /// Add a repository to the configuration, with an optional comment above its entry.
+    pub fn add_repository(&mut self, repo: Repository, comment: Option<&str>) -> ConfigResult<()> {
         repo.validate()
             .map_err(|msg| ConfigError::ValidationError { message: msg })?;
 
@@ -255,9 +261,17 @@ impl ConfigManager {
             .unwrap_or("")
             .trim()
             .to_string();
+        let comment = comment.map(comment_lines).unwrap_or_default();
         if holds_only_text && !description.is_empty() {
-            table.decor_mut().set_prefix(format!("{description}\n\n"));
+            table
+                .decor_mut()
+                .set_prefix(format!("{description}\n\n{comment}"));
             self.document.set_trailing("");
+        } else if holds_only_text {
+            table.decor_mut().set_prefix(comment);
+        } else if !comment.is_empty() {
+            // An entry after another one is separated from it by a blank line.
+            table.decor_mut().set_prefix(format!("\n{comment}"));
         }
 
         self.repositories_mut()?.push(table);
@@ -549,6 +563,16 @@ impl ConfigManager {
     }
 }
 
+/// Text as TOML comment lines: `# ` before each line, `#` alone for an empty one.
+fn comment_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| match line {
+            "" => "#\n".to_string(),
+            line => format!("# {line}\n"),
+        })
+        .collect()
+}
+
 /// The text of a file between the previous entry and this table's header.
 fn leading_text(table: Option<&Table>) -> String {
     let prefix = table.and_then(|table| table.decor().prefix());
@@ -706,7 +730,7 @@ workspaces = ["api", "core"]
         let mut manager = ConfigManager::create(&config_path).unwrap();
 
         let repo = Repository::new("git@github.com:test/repo.git", "test/repo");
-        manager.add_repository(repo).unwrap();
+        manager.add_repository(repo, None).unwrap();
         manager.save().unwrap();
 
         // Reload and verify

@@ -100,7 +100,7 @@ pub fn execute(config_path: &str, options: MoveOptions) -> Result<()> {
         }
 
         let mut target = ConfigManager::open(&target_file)?;
-        target.add_repository(moved)?;
+        target.add_repository(moved, None)?;
         target.save()?;
 
         if let Some(ref include) = options.include {

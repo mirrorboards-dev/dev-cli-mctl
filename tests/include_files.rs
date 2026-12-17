@@ -180,6 +180,122 @@ fn add_refuses_a_path_already_mirrored_in_another_file() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn add_with_comment_writes_it_above_the_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new()?;
+    let root = temp_dir.path();
+    write_mirror(root)?;
+
+    let output = mctl(
+        root,
+        &[
+            "add",
+            "git@github.com:org/second.git",
+            "--path",
+            "group/second",
+            "--include",
+            "./mirrors/existing.toml",
+            "--comment",
+            "The second library, built on the first.\n← old/second",
+        ],
+    )?;
+    assert_success(&output, "mctl add --comment");
+
+    let expected_include = r#"# Libraries shared by every application.
+
+# The library everything else builds on.
+[[repositories]]
+git = "git@github.com:org/library.git"
+path = "group/library"
+
+# The second library, built on the first.
+# ← old/second
+[[repositories]]
+git = "git@github.com:org/second.git"
+path = "group/second"
+"#;
+    assert_eq!(
+        fs::read_to_string(root.join("mirrors/existing.toml"))?,
+        expected_include
+    );
+
+    Ok(())
+}
+
+#[test]
+fn add_with_include_header_starts_the_new_file_with_its_description(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = TempDir::new()?;
+    let root = temp_dir.path();
+    write_mirror(root)?;
+
+    let output = mctl(
+        root,
+        &[
+            "add",
+            "git@github.com:org/application.git",
+            "--path",
+            "applications/org/application",
+            "--include",
+            "./mirrors/applications/org.toml",
+            "--include-header",
+            "The applications of the organization.\nOrganization org.",
+            "--comment",
+            "The first application.",
+        ],
+    )?;
+    assert_success(&output, "mctl add --include-header");
+
+    let expected_include = r#"# The applications of the organization.
+# Organization org.
+
+# The first application.
+[[repositories]]
+git = "git@github.com:org/application.git"
+path = "applications/org/application"
+"#;
+    assert_eq!(
+        fs::read_to_string(root.join("mirrors/applications/org.toml"))?,
+        expected_include
+    );
+
+    Ok(())
+}
+
+#[test]
+fn add_refuses_an_include_header_for_a_file_that_exists() -> Result<(), Box<dyn std::error::Error>>
+{
+    let temp_dir = TempDir::new()?;
+    let root = temp_dir.path();
+    write_mirror(root)?;
+
+    let output = mctl(
+        root,
+        &[
+            "add",
+            "git@github.com:org/second.git",
+            "--path",
+            "group/second",
+            "--include",
+            "./mirrors/existing.toml",
+            "--include-header",
+            "Another description.",
+        ],
+    )?;
+
+    assert!(
+        !output.status.success(),
+        "mctl add replaced the description of an existing include"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--include-header"));
+    assert_eq!(
+        fs::read_to_string(root.join("mirrors/existing.toml"))?,
+        EXISTING_INCLUDE
+    );
+
+    Ok(())
+}
+
+#[test]
 fn sync_with_path_clones_only_that_repository() -> Result<(), Box<dyn std::error::Error>> {
     let temp_dir = TempDir::new()?;
     let origins = temp_dir.path().join("origins");

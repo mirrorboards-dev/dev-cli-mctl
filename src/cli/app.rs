@@ -70,6 +70,14 @@ pub enum Commands {
         /// Write the entry to this include file (relative to the configuration; created if missing) and list it in [includes]
         #[arg(long)]
         include: Option<String>,
+
+        /// Comment written above the entry; each line of the text becomes a `#` line
+        #[arg(long)]
+        comment: Option<String>,
+
+        /// Description at the top of the include file, written only when --include creates the file; each line becomes a `#` line
+        #[arg(long, requires = "include")]
+        include_header: Option<String>,
     },
 
     /// List repositories in the configuration

@@ -54,6 +54,8 @@ pub fn execute(cli: Cli) -> Result<()> {
             workspace,
             skip_push,
             include,
+            comment,
+            include_header,
         } => add::execute(
             &cli.config,
             add::AddOptions {
@@ -65,6 +67,8 @@ pub fn execute(cli: Cli) -> Result<()> {
                 workspaces: workspace,
                 skip_push,
                 include,
+                comment,
+                include_header,
             },
         ),
         Commands::List { workspace, format } => list::execute(&cli.config, workspace, &format),
